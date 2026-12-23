@@ -170,7 +170,7 @@ test("redeemChallengeNonceIfUnused treats different nonces independently", async
   }
 });
 
-test("insertProcessedEventIfNew returns true for a fresh (booking_id, event_type) and false for a replay", async () => {
+test("insertProcessedEventIfNew returns true for a fresh event_id and false for a replay of the same one", async () => {
   const result = openTestDatabase();
   try {
     const bookingId = await seedBooking(result);
@@ -183,8 +183,11 @@ test("insertProcessedEventIfNew returns true for a fresh (booking_id, event_type
       isAnomaly: false,
       processedAt: Date.now(),
     };
+    // Dedupe is now by event_id, not (booking_id, event_type).
     assert.equal(await insertProcessedEventIfNew(result.db, event), true);
-    assert.equal(await insertProcessedEventIfNew(result.db, { ...event, eventId: "evt-2" }), false);
+    assert.equal(await insertProcessedEventIfNew(result.db, event), false);
+    // A genuinely new event id for the same booking/type is a new row.
+    assert.equal(await insertProcessedEventIfNew(result.db, { ...event, eventId: "evt-2" }), true);
 
     const row = await getProcessedEvent(result.db, bookingId, "locked");
     assert.equal(row?.eventId, "evt-1");
@@ -529,6 +532,100 @@ test("runMigrations adds Story 3.7's two balance-payment columns to a bookings t
     assert.equal(booking?.balancePaymentBuiltHash, null);
     assert.equal(booking?.balancePaymentTxHash, null);
     assert.equal(booking?.clientWalletAddress, "GCLIENTPRE37", "the pre-existing row must survive the migration");
+  } finally {
+    sqlite.close();
+  }
+});
+
+test("runMigrations migrates processed_events from the old composite key to event_id in place, preserving existing rows", async () => {
+  const sqlite = new Database(":memory:");
+  try {
+    sqlite.pragma("foreign_keys = ON");
+    // The pre-#222 DDL: processed_events keyed by (booking_id, event_type).
+    // A booking that emitted "locked" twice would only keep the first row
+    // because the second would conflict on the composite primary key.
+    sqlite.exec(`CREATE TABLE categories (
+      id TEXT PRIMARY KEY, name TEXT NOT NULL, slug TEXT NOT NULL UNIQUE, parent_category_id TEXT
+    )`);
+    sqlite.exec(`CREATE TABLE provider_profiles (
+      id TEXT PRIMARY KEY, wallet_address TEXT NOT NULL UNIQUE, category_id TEXT NOT NULL REFERENCES categories(id),
+      bio TEXT NOT NULL DEFAULT '', languages TEXT NOT NULL DEFAULT '[]', session_format TEXT NOT NULL,
+      session_length_minutes INTEGER NOT NULL, price_amount TEXT NOT NULL, deposit_rate_bps INTEGER NOT NULL,
+      cancellation_window_hours INTEGER NOT NULL, is_approved INTEGER NOT NULL DEFAULT 0,
+      verified_session_count INTEGER NOT NULL DEFAULT 0, provider_cancellation_count INTEGER NOT NULL DEFAULT 0,
+      created_at INTEGER NOT NULL
+    )`);
+    sqlite.exec(`CREATE TABLE bookings (
+      id TEXT PRIMARY KEY, provider_profile_id TEXT NOT NULL REFERENCES provider_profiles(id),
+      client_wallet_address TEXT NOT NULL, token_address TEXT NOT NULL, deposit_amount TEXT NOT NULL,
+      balance_amount TEXT NOT NULL DEFAULT '0', cancel_deadline INTEGER NOT NULL, escrow_state TEXT,
+      balance_state TEXT NOT NULL DEFAULT 'unpaid', created_at INTEGER NOT NULL
+    )`);
+    sqlite.exec(`CREATE TABLE processed_events (
+      booking_id TEXT NOT NULL, event_type TEXT NOT NULL, amount TEXT NOT NULL,
+      ledger INTEGER NOT NULL, event_id TEXT NOT NULL,
+      is_anomaly INTEGER NOT NULL DEFAULT 0, processed_at INTEGER NOT NULL,
+      PRIMARY KEY (booking_id, event_type)
+    )`);
+
+    const categoryId = randomUUID();
+    sqlite.prepare(`INSERT INTO categories (id, name, slug) VALUES (?, 'Consulting', ?)`).run(categoryId, `consulting-${categoryId}`);
+    const providerProfileId = randomUUID();
+    sqlite
+      .prepare(
+        `INSERT INTO provider_profiles
+          (id, wallet_address, category_id, session_format, session_length_minutes, price_amount, deposit_rate_bps, cancellation_window_hours, created_at)
+         VALUES (?, ?, ?, 'video', 50, '10000000', 2000, 24, ?)`,
+      )
+      .run(providerProfileId, `GPROVIDERPRE222${providerProfileId.replace(/-/g, "").toUpperCase()}`, categoryId, Date.now());
+    const bookingId = randomBookingId();
+    sqlite
+      .prepare(
+        `INSERT INTO bookings (id, provider_profile_id, client_wallet_address, token_address, deposit_amount, cancel_deadline, created_at)
+         VALUES (?, ?, 'GCLIENTPRE222', 'CTOKENPRE222', '1000000', ?, ?)`,
+      )
+      .run(bookingId, providerProfileId, Math.floor(Date.now() / 1000) + 3600, Date.now());
+
+    // Existing rows under the old key: one "locked" event for this booking.
+    sqlite
+      .prepare(
+        `INSERT INTO processed_events
+          (booking_id, event_type, amount, ledger, event_id, is_anomaly, processed_at)
+         VALUES (?, 'locked', '1000000', 1, 'evt-old-1', 0, ?)`,
+      )
+      .run(bookingId, Date.now());
+
+    // The migration under test: must rebuild the table in place with the
+    // new event_id primary key, without losing the existing row, and add
+    // the last_applied_* columns to bookings.
+    runMigrations(sqlite);
+
+    // The row survived the migration.
+    const rows = sqlite
+      .prepare(`SELECT * FROM processed_events WHERE booking_id = ?`)
+      .all(bookingId) as Array<{ event_id: string; event_type: string }>;
+    assert.equal(rows.length, 1);
+    assert.equal(rows[0]?.event_id, "evt-old-1");
+    assert.equal(rows[0]?.event_type, "locked");
+
+    // The new primary key is event_id (not the old composite key).
+    const tableSql = sqlite
+      .prepare(`SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'processed_events'`)
+      .get() as { sql: string };
+    assert.ok(tableSql.sql.includes("event_id TEXT NOT NULL PRIMARY KEY"), "processed_events must be keyed by event_id");
+    assert.ok(!tableSql.sql.includes("PRIMARY KEY (booking_id, event_type)"), "old composite key must be gone");
+
+    // The new bookings columns exist.
+    const columns = sqlite.prepare(`PRAGMA table_info(bookings)`).all() as Array<{ name: string }>;
+    assert.ok(columns.some((column) => column.name === "last_applied_ledger"), "bookings.last_applied_ledger must exist");
+    assert.ok(columns.some((column) => column.name === "last_applied_event_id"), "bookings.last_applied_event_id must exist");
+
+    // The pre-existing booking row still has its data.
+    const db = drizzle(sqlite, { schema });
+    const booking = await getBookingById(db, bookingId);
+    assert.equal(booking?.clientWalletAddress, "GCLIENTPRE222", "the pre-existing row must survive the migration");
+    assert.equal(booking?.lastAppliedLedger, null, "new columns start null on pre-existing rows");
+    assert.equal(booking?.lastAppliedEventId, null);
   } finally {
     sqlite.close();
   }

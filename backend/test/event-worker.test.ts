@@ -8,12 +8,14 @@
  */
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { eq } from "drizzle-orm";
 
 import { processEvent, runEventWorkerOnce, escrowStateForEvent } from "../src/chain/event-worker.js";
 import { getBookingById } from "../src/db/bookings.js";
 import { getCursor } from "../src/db/cursor.js";
 import { getProcessedEvent } from "../src/db/processedEvents.js";
-import type { FetchEvents } from "../src/chain/events.js";
+import * as schema from "../src/db/schema.js";
+import type { EventName, FetchEvents } from "../src/chain/events.js";
 import { closeDatabase, fakeChainEvent, openTestDatabase, randomBookingId, seedBooking } from "./helpers.js";
 
 test("a locked event sets escrow_state and leaves balance_state untouched", async () => {
@@ -30,17 +32,17 @@ test("a locked event sets escrow_state and leaves balance_state untouched", asyn
   }
 });
 
-test("replaying the same (booking_id, event_type) changes nothing and inserts no duplicate row", async () => {
+test("replaying the same event id changes nothing and inserts no duplicate row", async () => {
   const result = openTestDatabase();
   try {
     const bookingId = await seedBooking(result);
     const first = await processEvent(result.db, fakeChainEvent({ bookingId, eventType: "locked", id: "evt-1" }));
     assert.equal(first, "applied");
 
-    // A replay carries the chain's own new event id (RPC redelivery), but
-    // the same (bookingId, eventType) -- that pair is the dedupe key, not
-    // the event id.
-    const second = await processEvent(result.db, fakeChainEvent({ bookingId, eventType: "locked", id: "evt-2" }));
+    // A replay carries the same event id -- event_id is the dedupe key, so
+    // the second delivery is a no-op even though the RPC may redeliver it
+    // under a new cursor or in a later page.
+    const second = await processEvent(result.db, fakeChainEvent({ bookingId, eventType: "locked", id: "evt-1" }));
     assert.equal(second, "duplicate");
 
     const booking = await getBookingById(result.db, bookingId);
@@ -48,10 +50,41 @@ test("replaying the same (booking_id, event_type) changes nothing and inserts no
 
     const row = await getProcessedEvent(result.db, bookingId, "locked");
     assert.ok(row);
-    // The composite primary key on (booking_id, event_type) already
-    // guarantees only one row can exist; this asserts it holds the first
-    // event's id, confirming the second call was a genuine no-op insert.
+    // The event_id primary key guarantees only one row can exist; this
+    // asserts it holds the first event's id, confirming the second call was
+    // a genuine no-op insert.
     assert.equal(row.eventId, "evt-1");
+  } finally {
+    closeDatabase(result);
+  }
+});
+
+test("two events of the same type for one booking are both recorded, state stays the last applied one", async () => {
+  const result = openTestDatabase();
+  try {
+    const bookingId = await seedBooking(result);
+
+    // A booking can emit the same event type twice (e.g. a dispute opened,
+    // withdrawn and opened again). The second emission is not a duplicate --
+    // it has a different event id -- and both events are recorded.
+    const first = await processEvent(result.db, fakeChainEvent({ bookingId, eventType: "locked", id: "evt-1", ledger: 5 }));
+    assert.equal(first, "applied");
+    const second = await processEvent(result.db, fakeChainEvent({ bookingId, eventType: "locked", id: "evt-2", ledger: 6 }));
+    assert.equal(second, "applied");
+
+    const booking = await getBookingById(result.db, bookingId);
+    assert.equal(booking?.escrowState, "locked");
+    assert.equal(booking?.lastAppliedLedger, 6);
+    assert.equal(booking?.lastAppliedEventId, "evt-2");
+
+    // Both events are recorded in processed_events, keyed by event id.
+    const rows = await result.db
+      .select()
+      .from(schema.processedEvents)
+      .where(eq(schema.processedEvents.bookingId, bookingId));
+    assert.equal(rows.length, 2);
+    assert.equal(rows.some((row) => row.eventId === "evt-1"), true);
+    assert.equal(rows.some((row) => row.eventId === "evt-2"), true);
   } finally {
     closeDatabase(result);
   }
@@ -223,7 +256,129 @@ test("a failure between the dedupe insert and the escrow-state write leaves noth
   }
 });
 
-test("escrowStateForEvent maps all five event names to the right of the three escrow states", () => {
+test("an out-of-order page is applied in ledger order and a settled booking never regresses", async () => {
+  const result = openTestDatabase();
+  try {
+    const bookingId = await seedBooking(result);
+
+    // The page arrives out of order: ledger 10 first, then 5, then 8.
+    // The worker sorts by ledger, so they apply as 5 (locked), 8 (released),
+    // then 10 (locked -- refused because the booking is already terminal).
+    const events = [
+      fakeChainEvent({ bookingId, eventType: "locked", id: "evt-1", ledger: 10 }),
+      fakeChainEvent({ bookingId, eventType: "locked", id: "evt-2", ledger: 5 }),
+      fakeChainEvent({ bookingId, eventType: "released", id: "evt-3", ledger: 8 }),
+    ];
+    const fetchEvents: FetchEvents = async () => ({ events, cursor: "cursor-after-page" });
+    const batchResult = await runEventWorkerOnce({ db: result.db, fetchEvents });
+    assert.equal(batchResult.applied, 3);
+    assert.equal(batchResult.duplicates, 0);
+
+    const booking = await getBookingById(result.db, bookingId);
+    // The booking ends in released (the highest non-terminal transition in
+    // ledger order), and the late locked event could not regress it.
+    assert.equal(booking?.escrowState, "released");
+    assert.equal(booking?.lastAppliedLedger, 8);
+    assert.equal(booking?.lastAppliedEventId, "evt-3");
+  } finally {
+    closeDatabase(result);
+  }
+});
+
+test("a full replay of the same events leaves the booking state unchanged", async () => {
+  const result = openTestDatabase();
+  try {
+    const bookingId = await seedBooking(result);
+
+    const events = [
+      fakeChainEvent({ bookingId, eventType: "locked", id: "evt-1", ledger: 1 }),
+      fakeChainEvent({ bookingId, eventType: "released", id: "evt-2", ledger: 2 }),
+    ];
+    const fetchEvents: FetchEvents = async () => ({ events, cursor: "cursor-after-page" });
+
+    const firstRun = await runEventWorkerOnce({ db: result.db, fetchEvents });
+    assert.equal(firstRun.applied, 2);
+
+    const bookingAfterFirst = await getBookingById(result.db, bookingId);
+    assert.equal(bookingAfterFirst?.escrowState, "released");
+    assert.equal(bookingAfterFirst?.lastAppliedLedger, 2);
+
+    // Replay the exact same events -- every event id is already recorded,
+    // so every call is a duplicate and nothing changes.
+    const secondRun = await runEventWorkerOnce({ db: result.db, fetchEvents });
+    assert.equal(secondRun.applied, 0);
+    assert.equal(secondRun.duplicates, 2);
+
+    const bookingAfterSecond = await getBookingById(result.db, bookingId);
+    assert.equal(bookingAfterSecond?.escrowState, "released");
+    assert.equal(bookingAfterSecond?.lastAppliedLedger, 2);
+    assert.equal(bookingAfterSecond?.lastAppliedEventId, "evt-2");
+  } finally {
+    closeDatabase(result);
+  }
+});
+
+test("a terminal booking refuses an older event and does not regress", async () => {
+  const result = openTestDatabase();
+  try {
+    const bookingId = await seedBooking(result);
+
+    // The booking is settled at released (terminal).
+    const first = await processEvent(result.db, fakeChainEvent({ bookingId, eventType: "released", id: "evt-1", ledger: 10 }));
+    assert.equal(first, "applied");
+    let booking = await getBookingById(result.db, bookingId);
+    assert.equal(booking?.escrowState, "released");
+    assert.equal(booking?.lastAppliedLedger, 10);
+
+    // An older locked event from an earlier ledger arrives late. Both the
+    // terminal guard and the ledger guard refuse it -- the booking stays
+    // released.
+    const second = await processEvent(result.db, fakeChainEvent({ bookingId, eventType: "locked", id: "evt-2", ledger: 5 }));
+    assert.equal(second, "applied"); // recorded as processed, just not applied to state
+
+    booking = await getBookingById(result.db, bookingId);
+    assert.equal(booking?.escrowState, "released");
+    assert.equal(booking?.lastAppliedLedger, 10);
+    assert.equal(booking?.lastAppliedEventId, "evt-1");
+  } finally {
+    closeDatabase(result);
+  }
+});
+
+test("a non-terminal booking refuses an event from an earlier ledger than the last applied one", async () => {
+  const result = openTestDatabase();
+  try {
+    const bookingId = await seedBooking(result);
+
+    const first = await processEvent(result.db, fakeChainEvent({ bookingId, eventType: "locked", id: "evt-1", ledger: 10 }));
+    assert.equal(first, "applied");
+    let booking = await getBookingById(result.db, bookingId);
+    assert.equal(booking?.escrowState, "locked");
+    assert.equal(booking?.lastAppliedLedger, 10);
+
+    // A later event from an earlier ledger is stale -- refused, state stays
+    // locked and last_applied_ledger is not rewound.
+    const second = await processEvent(result.db, fakeChainEvent({ bookingId, eventType: "locked", id: "evt-2", ledger: 5 }));
+    assert.equal(second, "applied"); // recorded, but state write refused
+
+    booking = await getBookingById(result.db, bookingId);
+    assert.equal(booking?.escrowState, "locked");
+    assert.equal(booking?.lastAppliedLedger, 10);
+    assert.equal(booking?.lastAppliedEventId, "evt-1");
+  } finally {
+    closeDatabase(result);
+  }
+});
+
+test("escrowStateForEvent throws for an event name it does not cover", () => {
+  // A new event name without a mapping is caught at runtime by the
+  // exhaustiveness guard, so an event worker can never silently apply a
+  // state it does not understand.
+  assert.throws(
+    () => escrowStateForEvent("disputed" as unknown as EventName),
+    /No escrow state mapping/,
+  );
+
   assert.equal(escrowStateForEvent("locked"), "locked");
   assert.equal(escrowStateForEvent("released"), "released");
   assert.equal(escrowStateForEvent("forfeited"), "released");

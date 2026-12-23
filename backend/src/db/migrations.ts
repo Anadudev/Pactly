@@ -154,10 +154,9 @@ const STATEMENTS: readonly string[] = [
     event_type TEXT NOT NULL,
     amount TEXT NOT NULL,
     ledger INTEGER NOT NULL,
-    event_id TEXT NOT NULL,
+    event_id TEXT NOT NULL PRIMARY KEY,
     is_anomaly INTEGER NOT NULL DEFAULT 0,
-    processed_at INTEGER NOT NULL,
-    PRIMARY KEY (booking_id, event_type)
+    processed_at INTEGER NOT NULL
   )`,
   `CREATE TABLE IF NOT EXISTS escrow_contract_deployments (
     booking_id TEXT NOT NULL,
@@ -398,6 +397,47 @@ function createIndexes(sqlite: Database): void {
 function hasColumn(sqlite: Database, table: string, column: string): boolean {
   const columns = sqlite.prepare(`PRAGMA table_info(${table})`).all() as Array<{ name: string }>;
   return columns.some((existing) => existing.name === column);
+}
+
+/**
+ * Issue #222: migrates `processed_events` from the old composite primary
+ * key `(booking_id, event_type)` to `event_id`. SQLite cannot `ALTER` a
+ * primary key, so when the old shape is detected the table is rebuilt in
+ * place: a new table with the new key, existing rows copied across, the
+ * old table dropped, and the new one renamed. Existing rows keep all their
+ * data and simply gain the new key -- no event is lost.
+ *
+ * The old shape is detected by reading the table's own DDL from
+ * `sqlite_master` and checking for the old `PRIMARY KEY (booking_id,
+ * event_type)` text. A database created after this change already has the
+ * new key, so the check is a no-op.
+ */
+function migrateProcessedEventsToEventIdKey(sqlite: Database): void {
+  const row = sqlite
+    .prepare(`SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'processed_events'`)
+    .get() as { sql: string } | undefined;
+  if (!row || !row.sql.includes("PRIMARY KEY (booking_id, event_type)")) {
+    return;
+  }
+  sqlite.exec(`BEGIN IMMEDIATE`);
+  try {
+    sqlite.exec(`CREATE TABLE processed_events_new (
+      booking_id TEXT NOT NULL,
+      event_type TEXT NOT NULL,
+      amount TEXT NOT NULL,
+      ledger INTEGER NOT NULL,
+      event_id TEXT NOT NULL PRIMARY KEY,
+      is_anomaly INTEGER NOT NULL DEFAULT 0,
+      processed_at INTEGER NOT NULL
+    )`);
+    sqlite.exec(`INSERT INTO processed_events_new SELECT * FROM processed_events`);
+    sqlite.exec(`DROP TABLE processed_events`);
+    sqlite.exec(`ALTER TABLE processed_events_new RENAME TO processed_events`);
+    sqlite.exec(`COMMIT`);
+  } catch {
+    sqlite.exec(`ROLLBACK`);
+    throw new Error("Failed to migrate processed_events to event_id primary key");
+  }
 }
 
 /** Applies every `CREATE TABLE IF NOT EXISTS` statement, in order (later
@@ -686,6 +726,14 @@ export function runMigrations(sqlite: Database): void {
   if (!hasColumn(sqlite, "bookings", "provider_cancellation_counted_at")) {
     sqlite.exec(`ALTER TABLE bookings ADD COLUMN provider_cancellation_counted_at INTEGER`);
   }
+  // Issue #222: the last applied ledger and event id per booking, used to
+  // refuse an older, out-of-order event that would regress a settled booking.
+  if (!hasColumn(sqlite, "bookings", "last_applied_ledger")) {
+    sqlite.exec(`ALTER TABLE bookings ADD COLUMN last_applied_ledger INTEGER`);
+  }
+  if (!hasColumn(sqlite, "bookings", "last_applied_event_id")) {
+    sqlite.exec(`ALTER TABLE bookings ADD COLUMN last_applied_event_id TEXT`);
+  }
   // Appointment buffer: minutes kept free after a locked booking before
   // another slot is offered. Default 0 keeps adjacent slots (existing rows).
   if (!hasColumn(sqlite, "provider_profiles", "buffer_minutes")) {
@@ -707,6 +755,9 @@ export function runMigrations(sqlite: Database): void {
   if (!hasColumn(sqlite, "bookings", "client_reminder_silenced")) {
     sqlite.exec(`ALTER TABLE bookings ADD COLUMN client_reminder_silenced INTEGER NOT NULL DEFAULT 0`);
   }
+  // Issue #222: migrate processed_events from the old composite key to
+  // event_id, in place, before indexes are built.
+  migrateProcessedEventsToEventIdKey(sqlite);
   // Issue #261: last, so every column an index names already exists on a
   // database created before that column did.
   createIndexes(sqlite);

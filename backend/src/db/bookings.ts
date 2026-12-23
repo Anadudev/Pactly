@@ -437,6 +437,38 @@ export function updateEscrowStateIfNotTerminalSync(db: DbOrTx, id: string, escro
   return result.changes > 0;
 }
 
+/**
+ * Issue #222: the event worker's guarded state write. Touches `escrowState`
+ * alone -- never `balanceState` (AD-3). Refuses to move a booking that is
+ * already in a terminal state (`released`/`refunded`), and refuses to apply
+ * an event whose ledger is earlier than the last applied ledger stored on
+ * the booking. Both refusals leave the row untouched. When the write does
+ * happen, `last_applied_ledger` and `last_applied_event_id` are advanced to
+ * this event's values. Returns `true` only when a row was actually written;
+ * `false` when the booking was already terminal, the event is stale
+ * (earlier ledger than the last applied one), or the booking does not exist.
+ */
+export function updateEscrowStateIfNotTerminalAndNotStaleSync(
+  db: DbOrTx,
+  id: string,
+  escrowState: EscrowState,
+  ledger: number,
+  eventId: string,
+): boolean {
+  const result = db
+    .update(bookings)
+    .set({ escrowState, lastAppliedLedger: ledger, lastAppliedEventId: eventId })
+    .where(
+      and(
+        eq(bookings.id, id),
+        or(isNull(bookings.escrowState), notInArray(bookings.escrowState, [...TERMINAL_ESCROW_STATES])),
+        or(isNull(bookings.lastAppliedLedger), lte(bookings.lastAppliedLedger, ledger)),
+      ),
+    )
+    .run();
+  return result.changes > 0;
+}
+
 /** Story 3.8: sets the client's private note on a booking (up to 500 chars).
  * The note is visible on the booking detail page to the shop and the client,
  * never on the public profile or discovery. An empty note clears the

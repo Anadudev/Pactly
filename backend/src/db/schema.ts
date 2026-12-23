@@ -529,6 +529,18 @@ export const bookings = sqliteTable("bookings", {
   providerCancellationCountedAt: integer("provider_cancellation_counted_at"),
 
   /**
+   * Issue #222: the ledger sequence of the last chain event this worker
+   * applied to this booking. Used to refuse an older, out-of-order event
+   * that would regress a settled booking back to a prior state. `null`
+   * until the booking's first event is applied.
+   */
+  lastAppliedLedger: integer("last_applied_ledger"),
+  /** Issue #222: the RPC event id of the last chain event applied to this
+   * booking, stored alongside `lastAppliedLedger` for traceability. `null`
+   * until the booking's first event is applied. */
+  lastAppliedEventId: text("last_applied_event_id"),
+
+  /**
    * Story: Mark client arrived -- the shop marks when a client walks in for
    * a locked booking, at or after the appointment start. Set once by the
    * provider; clients see it but cannot set it themselves. UTC epoch seconds.
@@ -675,10 +687,13 @@ export const eventWorkerState = sqliteTable("event_worker_state", {
 });
 
 /**
- * The dedupe ledger AD-9 requires: one row per `(booking_id, event_type)`
- * ever applied. A batch that replays an already-processed pair inserts
- * nothing here and changes nothing else -- see
- * `../chain/event-worker.ts`'s `processEvent`.
+ * The dedupe ledger AD-9 requires: one row per RPC `event_id` ever applied.
+ * A batch that replays an already-processed event id inserts nothing here
+ * and changes nothing else -- see `../chain/event-worker.ts`'s `processEvent`.
+ * Keyed by `event_id` (unique per emitted event) rather than
+ * `(booking_id, event_type)`, so a booking can emit the same event type
+ * twice (e.g. a dispute opened, withdrawn and opened again) without the
+ * second emission being treated as a duplicate and dropped.
  */
 export const processedEvents = sqliteTable(
   "processed_events",
@@ -691,8 +706,8 @@ export const processedEvents = sqliteTable(
     /** Integer string, smallest unit (AD-7), round-tripped exactly. */
     amount: text("amount").notNull(),
     ledger: integer("ledger").notNull(),
-    /** The RPC event's own id; kept for traceability, not for dedup --
-     * `(bookingId, eventType)` is the dedupe key. */
+    /** The RPC event's own id -- the dedupe key. Unique per emitted event,
+     * so two events of the same type for one booking both get their own row. */
     eventId: text("event_id").notNull(),
     /** Set when the booking id had no matching row -- surfaced as an
      * anomaly (the I/O matrix's "unknown booking id" row) rather than
@@ -700,7 +715,7 @@ export const processedEvents = sqliteTable(
     isAnomaly: integer("is_anomaly", { mode: "boolean" }).notNull().default(false),
     processedAt: integer("processed_at").notNull(),
   },
-  (table) => [primaryKey({ columns: [table.bookingId, table.eventType] })],
+  (table) => [primaryKey({ columns: [table.eventId] })],
 );
 
 /**

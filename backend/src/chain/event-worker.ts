@@ -5,12 +5,17 @@
  *
  * `runEventWorkerOnce` is one batch: read the stored cursor, fetch events
  * since it through the injected `FetchEvents` seam (`events.ts`), apply
- * each one at most once (`processed_events` dedupes by
- * `(booking_id, event_type)`), then advance the cursor -- so a restart
- * resumes from where it left off rather than from the first ledger.
+ * each one at most once (`processed_events` dedupes by `event_id`), then
+ * advance the cursor -- so a restart resumes from where it left off rather
+ * than from the first ledger. Events within a batch are applied in ledger
+ * order, and a settled booking never regresses to an earlier state.
  */
 import { getCursor, setCursor } from "../db/cursor.js";
-import { getBookingById, recordVerifiedSessionCountedSync, updateEscrowStateSync } from "../db/bookings.js";
+import {
+  getBookingById,
+  recordVerifiedSessionCountedSync,
+  updateEscrowStateIfNotTerminalAndNotStaleSync,
+} from "../db/bookings.js";
 import { insertProcessedEventIfNewSync } from "../db/processedEvents.js";
 import type { Db, DbOrTx } from "../db/client.js";
 import type { EscrowState } from "../db/schema.js";
@@ -33,6 +38,12 @@ export function escrowStateForEvent(eventType: EventName): EscrowState {
     case "refunded":
     case "cancelled":
       return "refunded";
+    default:
+      // Issue #222: `escrowStateForEvent` must cover every event name the
+      // contract can emit. If a new event name is added to `EVENT_NAMES`
+      // without a mapping here, TypeScript's exhaustiveness check should
+      // catch it at compile time; this runtime guard is defense in depth.
+      throw new Error(`No escrow state mapping for event type "${eventType as string}"`);
   }
 }
 
@@ -41,8 +52,15 @@ export type ProcessEventOutcome = "applied" | "duplicate" | "anomaly";
 export interface ProcessEventDeps {
   /** Overridable only so a test can simulate a failure between the dedupe
    * insert and the escrow-state write (see event-worker.test.ts's atomic
-   * transaction test); the real writer is always {@link updateEscrowStateSync}. */
-  updateEscrowState?: (tx: DbOrTx, bookingId: string, escrowState: EscrowState) => void;
+   * transaction test); the real writer is always
+   * {@link updateEscrowStateIfNotTerminalAndNotStaleSync}. */
+  updateEscrowState?: (
+    tx: DbOrTx,
+    bookingId: string,
+    escrowState: EscrowState,
+    ledger: number,
+    eventId: string,
+  ) => boolean;
 }
 
 /** Applies one event, at most once. Returns which of the three I/O-matrix
@@ -63,7 +81,7 @@ export async function processEvent(
   log: (message: string) => void = defaultLog,
   deps: ProcessEventDeps = {},
 ): Promise<ProcessEventOutcome> {
-  const updateEscrowState = deps.updateEscrowState ?? updateEscrowStateSync;
+  const updateEscrowState = deps.updateEscrowState ?? updateEscrowStateIfNotTerminalAndNotStaleSync;
   const booking = await getBookingById(db, event.bookingId);
 
   // Synchronous throughout, per better-sqlite3's transaction contract: an
@@ -80,12 +98,18 @@ export async function processEvent(
       processedAt: Date.now(),
     });
     if (inserted && booking) {
-      updateEscrowState(tx, event.bookingId, escrowStateForEvent(event.eventType));
-      // Issue #2: only a genuine `released` event counts as a verified
-      // session -- `forfeited` (also mapped to `released`) is a no-show
-      // outcome, not a completed appointment. The booking-level marker keeps
-      // a replay or a second reconciler from counting it twice.
-      if (event.eventType === "released") {
+      // Issue #222: the state write is guarded -- it refuses to regress a
+      // terminal booking and refuses an event from an earlier ledger than
+      // the last applied one. Only when the write actually happens is the
+      // verified-session counter incremented (a declined write never counts).
+      const wrote = updateEscrowState(
+        tx,
+        event.bookingId,
+        escrowStateForEvent(event.eventType),
+        event.ledger,
+        event.id,
+      );
+      if (wrote && event.eventType === "released") {
         recordVerifiedSessionCountedSync(tx, event.bookingId, booking.providerProfileId, Math.floor(Date.now() / 1000));
       }
     }
@@ -93,8 +117,8 @@ export async function processEvent(
   });
 
   if (!isNew) {
-    // Replay of an already-processed (booking_id, event_type) pair:
-    // nothing changes, including the booking row untouched below.
+    // Replay of an already-processed event id: nothing changes, the booking
+    // row is left untouched.
     return "duplicate";
   }
   if (!booking) {
@@ -135,10 +159,15 @@ export async function runEventWorkerOnce(deps: EventWorkerDeps): Promise<RunEven
   const cursor = await getCursor(db);
   const { events, cursor: nextCursor } = await fetchEvents(cursor);
 
+  // Issue #222: events within one page are applied in ledger order, so an
+  // out-of-order page (e.g. [ledger 10, ledger 5, ledger 8]) cannot regress
+  // a booking by applying a later event before an earlier one.
+  const orderedEvents = [...events].sort((a, b) => a.ledger - b.ledger);
+
   let applied = 0;
   let duplicates = 0;
   let anomalies = 0;
-  for (const event of events) {
+  for (const event of orderedEvents) {
     const outcome = await processEvent(db, event, log);
     if (outcome === "applied") applied += 1;
     else if (outcome === "duplicate") duplicates += 1;
